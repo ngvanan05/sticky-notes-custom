@@ -35,6 +35,7 @@ class TrayManager:
         self.open_notes = {}
         self._plain_text_cache = {}   # note_id -> (last_edited, plain text)
         self._note_list = None
+        self._quick_note_id = None    # last note opened via --new-note
         self._settings_dialog = None
         self._about_dialog = None
         self._shortcuts_dialog = None
@@ -75,14 +76,18 @@ class TrayManager:
                     autostart.set_enabled(True)
                 except OSError:
                     pass  # filesystem hiccup; user can enable via Settings
+            elif "--new-note" in sys.argv:
+                QTimer.singleShot(0, self.quick_note)
             elif not is_autostart:
                 self._create_new_note()
             # else: autostart with no saved notes → stay silent in the tray.
 
             settings.setValue("first_launch_completed", True)
+        elif "--new-note" in sys.argv:
+            QTimer.singleShot(0, self.quick_note)
         elif not is_autostart:
-            # A manual launch (app menu, Super+E) means "I want my notes":
-            # open the list rather than leaving only a tray icon.
+            # A manual launch (app menu) means "I want my notes": open the
+            # list rather than leaving only a tray icon.
             QTimer.singleShot(0, self.show_note_list)
 
         # Self-heal the autostart entry on every launch. If the user enabled
@@ -177,11 +182,49 @@ class TrayManager:
         note.activateWindow()
         self._refresh_note_list()
 
+    @staticmethod
+    def _is_blank(note) -> bool:
+        """Nothing typed and never renamed — not worth keeping."""
+        return note._title_is_default and not note.plain_text().strip()
+
+    def quick_note(self):
+        """Super+E. Opens a blank note centred and ready for typing; pressed
+        again while that note is still blank and focused, it closes it."""
+        prev = self.open_notes.get(self._quick_note_id)
+        if prev is not None and self._is_blank(prev) and prev.isActiveWindow():
+            prev._handle_delete()
+            return
+
+        screen = QGuiApplication.primaryScreen().availableGeometry()
+        w = max(280, min(480, screen.width() // 8))
+        h = max(280, min(480, screen.height() // 6))
+        self._create_new_note(geometry_data=(
+            screen.x() + (screen.width() - w) // 2,
+            screen.y() + (screen.height() - h) // 2,
+            w, h,
+        ))
+        note = list(self.open_notes.values())[-1]
+        self._quick_note_id = note.note_id
+
+        def focus():
+            note.raise_()
+            note.activateWindow()
+            note.text_edit.setFocus()
+        focus()
+        # The first activation can lose to the window manager's own focus
+        # handling of a freshly mapped window; repeat once it has settled.
+        QTimer.singleShot(150, focus)
+
     def hide_note(self, note_id: str):
-        """Close a note's window but keep the note."""
-        note = self.open_notes.pop(note_id, None)
+        """Close a note's window but keep the note — unless it's blank, in
+        which case it's discarded rather than left as an empty list entry."""
+        note = self.open_notes.get(note_id)
         if note is None:
             return
+        if self._is_blank(note):
+            note._handle_delete()
+            return
+        self.open_notes.pop(note_id)
         note._hidden = True
         note.close()          # closeEvent saves, now with hidden=True
         note.deleteLater()
@@ -220,6 +263,8 @@ class TrayManager:
         """A second launch forwarded its request here (see run_stickynotes)."""
         if message == "toggle-list":
             self.toggle_note_list()
+        elif message == "new-note":
+            self.quick_note()
         else:
             self.show_note_list()
 
@@ -289,8 +334,13 @@ class TrayManager:
         )
 
     def _save_all_notes(self):
-        for note in self.open_notes.values():
-            note._save()
+        for note in list(self.open_notes.values()):
+            if self._is_blank(note):
+                # Blank notes aren't kept across restarts.
+                note._is_being_deleted = True
+                self._handle_note_deletion(note.note_id)
+            else:
+                note._save()
 
     def _setup_tray_icon(self):
         self.tray_icon = QSystemTrayIcon(utils.create_tray_icon(), parent=self.app)

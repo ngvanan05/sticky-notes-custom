@@ -82,6 +82,8 @@ def _launch_message() -> str:
     """What this launch asks of the (possibly already running) app."""
     if "--toggle-list" in sys.argv:
         return "toggle-list"
+    if "--new-note" in sys.argv:
+        return "new-note"
     if "--autostart" in sys.argv:
         return ""          # login autostart: never pop anything up
     return "list"
