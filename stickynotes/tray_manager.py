@@ -1,0 +1,372 @@
+# stickynotes/tray_manager.py
+
+import os
+import sys
+
+from PyQt6.QtWidgets import QApplication, QSystemTrayIcon, QMenu
+from PyQt6.QtGui import QAction, QGuiApplication
+from PyQt6.QtCore import QSettings, QTimer
+from .note_window import StickyNote, SettingsDialog, AboutDialog, ShortcutsDialog
+from . import autostart
+from . import utils
+from . import config
+
+
+# Set once at import time: are we in the failing case (snap autostart firing
+# during a Wayland session, where Mutter overrides our window positions during
+# its initial placement phase)? Used to scope the deferred-reapply workaround
+# so manual launches and X11 sessions don't pay the cost.
+_AUTOSTART_ON_WAYLAND = (
+    "--autostart" in sys.argv
+    and os.environ.get("XDG_SESSION_TYPE") == "wayland"
+)
+
+
+class TrayManager:
+    """Manages the system tray icon and application life cycle."""
+
+    def __init__(self, app: QApplication):
+        self.app = app
+        self.open_notes = {}
+        self._settings_dialog = None
+        self._about_dialog = None
+        self._shortcuts_dialog = None
+
+        self.app.setQuitOnLastWindowClosed(False)
+        # app.quit() does not call closeEvent on individual windows, so any
+        # unsaved position/size would be lost. Flush every note before exit.
+        self.app.aboutToQuit.connect(self._save_all_notes)
+
+        self._setup_tray_icon()
+        self._load_notes()
+
+        # Decide whether to show a starter note when no notes were restored.
+        # Three states map to three behaviors:
+        #   - first launch ever (no QSettings flag yet)  → welcoming note
+        #   - subsequent manual launch with no notes     → blank starter
+        #   - autostart launch with no notes             → silent tray
+        #
+        # The autostart case is the important one: without this gate, every
+        # login on an empty state would flash up an unwanted blank note —
+        # the exact "gets in your way" behavior the app is positioned against.
+        if not self.open_notes:
+            settings = QSettings(config.ORG_NAME, config.APP_NAME)
+            is_first_ever = not settings.value(
+                "first_launch_completed", False, type=bool
+            )
+            is_autostart = "--autostart" in sys.argv
+
+            if is_first_ever:
+                self._create_welcome_note()
+                # Default autostart ON for new installs — better UX (the
+                # app is just there at every login without the user having
+                # to discover Settings first). Toggle off any time from
+                # Settings if not wanted. Existing users (flag already
+                # set) keep whatever preference they previously had —
+                # this branch never runs for them.
+                try:
+                    autostart.set_enabled(True)
+                except OSError:
+                    pass  # filesystem hiccup; user can enable via Settings
+            elif not is_autostart:
+                self._create_new_note()
+            # else: autostart with no saved notes → stay silent in the tray.
+
+            settings.setValue("first_launch_completed", True)
+
+        # Self-heal the autostart entry on every launch. If the user enabled
+        # autostart on an older version with a different Exec format (e.g.
+        # before --autostart was added), the file in $SNAP_USER_DATA was
+        # never rewritten by the snap upgrade. Rewriting it here with the
+        # current code's format migrates it forward so the next login uses
+        # the up-to-date desktop entry. No-op when autostart is disabled.
+        if autostart.is_enabled():
+            try:
+                autostart.set_enabled(True)
+            except OSError:
+                pass  # leave the stale file rather than crash on startup
+
+    def _hide_from_dock_enabled(self) -> bool:
+        """The effective dock preference for this session.
+
+        Fails SAFE. The stored value is only honoured when there is actually a
+        system tray and we're on xcb; otherwise notes stay visible in the dock.
+        That matters because the tray is the only route back to a dock-hidden
+        app, and Settings itself is opened from the tray — so a user who
+        enabled this and later lost their tray (extension removed, different
+        desktop, switched to native Wayland) would otherwise be locked out of
+        their own notes with no way to undo it.
+
+        The stored value is deliberately left untouched, so the preference
+        comes back on its own once a tray is available again.
+        """
+        settings = QSettings(config.ORG_NAME, config.APP_NAME)
+        if not settings.value(config.SETTING_HIDE_FROM_DOCK, False, type=bool):
+            return False
+        if not QSystemTrayIcon.isSystemTrayAvailable():
+            return False
+        return QApplication.platformName() == "xcb"
+
+    def _apply_hide_from_dock(self, hidden: bool):
+        """Push the preference to every open note. The dock lists an app as
+        running if ANY of its windows is listed, so this only takes effect when
+        all notes agree — which is why the setting is app-global."""
+        for note in self.open_notes.values():
+            note.set_hidden_from_dock(hidden)
+
+    def _create_welcome_note(self):
+        """First-launch onboarding note. Pre-filled with a short tour so a
+        brand-new user discovers the non-obvious features (collapse,
+        keyboard shortcuts, theme switcher) within seconds of install."""
+        # HTML (not plain text). StickyNote routes content starting with '<'
+        # through setHtml, the same load path restored notes use. Loading
+        # via setPlainText was leaving the char format in an unspecified
+        # state — Ctrl+B/I/U/Shift+S applied formatting but couldn't toggle
+        # it back. HTML gives every character an explicit char format so
+        # the toggle is well-defined from the first press.
+        body = (
+            "<p>A few quick tips:</p>"
+            "<ul>"
+            "<li>Double-click the title bar to collapse to a pill</li>"
+            "<li>Ctrl+B, Ctrl+I, Ctrl+U for bold, italic, underline</li>"
+            "<li>Click the + button to add another note</li>"
+            "<li>Click ••• to switch themes or delete</li>"
+            "</ul>"
+            "<p>Click the title to rename. Edit or delete this note whenever.</p>"
+        )
+        # Size the welcome note so the tips fit without scrolling — the
+        # default new-note size clips most of the lines. Center it on the
+        # primary screen so it lands somewhere obvious on first launch.
+        w, h = 460, 380
+        screen = QGuiApplication.primaryScreen()
+        if screen is not None:
+            g = screen.availableGeometry()
+            x = g.x() + (g.width() - w) // 2
+            y = g.y() + (g.height() - h) // 2
+        else:
+            x, y = 250, 200
+        self._create_new_note(
+            title="Welcome to Sticky Notes",
+            content=body,
+            geometry_data=(x, y, w, h),
+        )
+
+    def _save_all_notes(self):
+        for note in self.open_notes.values():
+            note._save()
+
+    def _setup_tray_icon(self):
+        self.tray_icon = QSystemTrayIcon(utils.create_tray_icon(), parent=self.app)
+        self.tray_icon.setToolTip("Sticky Notes")
+
+        self.menu = QMenu()
+        # Rebuild the whole menu each time it's shown so the dynamic note
+        # list reflects current titles, last-edited order, and open notes.
+        self.menu.aboutToShow.connect(self._rebuild_menu)
+        self._rebuild_menu()
+
+        self.tray_icon.setContextMenu(self.menu)
+        self.tray_icon.show()
+
+    def _rebuild_menu(self):
+        """(Re)build the tray menu. Note list lives under a 'Show Note' submenu
+        so the main menu stays short; the submenu itself shows newest-edited
+        first and is capped by TRAY_MENU_NOTE_LIMIT."""
+        self.menu.clear()
+
+        new_note_action = QAction("New Note", parent=self.menu)
+        new_note_action.triggered.connect(lambda _checked=False: self._create_new_note())
+        self.menu.addAction(new_note_action)
+
+        show_all_action = QAction("Show All Notes", parent=self.menu)
+        show_all_action.triggered.connect(self._show_all_notes)
+        self.menu.addAction(show_all_action)
+
+        # "Show Note ▶" submenu — Qt renders the arrow automatically.
+        show_note_menu = self.menu.addMenu("Show Note")
+        self._populate_show_note_submenu(show_note_menu)
+
+        self.menu.addSeparator()
+        settings_action = QAction("Settings", parent=self.menu)
+        settings_action.triggered.connect(self._show_settings)
+        self.menu.addAction(settings_action)
+
+        # Sits between Settings and About, the conventional slot for a reference
+        # entry: Settings changes things, this only explains them.
+        shortcuts_action = QAction("Keyboard Shortcuts", parent=self.menu)
+        shortcuts_action.triggered.connect(self._show_shortcuts)
+        self.menu.addAction(shortcuts_action)
+
+        about_action = QAction("About Sticky Notes", parent=self.menu)
+        about_action.triggered.connect(self._show_about)
+        self.menu.addAction(about_action)
+
+        self.menu.addSeparator()
+        quit_action = QAction("Quit", parent=self.menu)
+        quit_action.triggered.connect(self.app.quit)
+        self.menu.addAction(quit_action)
+
+    def _populate_show_note_submenu(self, submenu):
+        """Fill the 'Show Note' submenu with one entry per open note, sorted
+        by last_edited descending. Empty state shows a single disabled hint."""
+        if not self.open_notes:
+            empty = QAction("(no saved notes)", parent=submenu)
+            empty.setEnabled(False)
+            submenu.addAction(empty)
+            return
+
+        notes = sorted(
+            self.open_notes.values(),
+            key=lambda n: n.last_edited or "",
+            reverse=True,
+        )
+        cap = max(0, int(config.TRAY_MENU_NOTE_LIMIT))
+        shown = notes[:cap] if cap else notes
+        for note in shown:
+            title = note.title or config.DEFAULT_NOTE_TITLE
+            # Defensive elide so a rogue long title can't blow out the menu.
+            if len(title) > config.MAX_TITLE_LENGTH:
+                title = title[: config.MAX_TITLE_LENGTH - 1] + "…"
+            action = QAction(title, parent=submenu)
+            # Bind note_id at lambda-creation time so the closure doesn't
+            # capture the loop variable's final value.
+            action.triggered.connect(
+                lambda _checked=False, nid=note.note_id: self._focus_note(nid)
+            )
+            submenu.addAction(action)
+        hidden = len(notes) - len(shown)
+        if hidden > 0:
+            more = QAction(f"+{hidden} more…", parent=submenu)
+            more.setEnabled(False)
+            submenu.addAction(more)
+
+    def _focus_note(self, note_id: str):
+        note = self.open_notes.get(note_id)
+        if note is None:
+            return
+        note.show()
+        note.raise_()
+        note.activateWindow()
+
+    def _create_new_note(
+        self,
+        note_id=None,
+        content="",
+        geometry_data=None,
+        theme=None,
+        collapsed=False,
+        title=None,
+        last_edited=None,
+        pinned=False,
+    ):
+        theme = theme or config.DEFAULT_THEME
+        note = StickyNote(
+            note_id, content, geometry_data, theme, collapsed, title, last_edited,
+            pinned, self._hide_from_dock_enabled(),
+        )
+        note.noteDeleted.connect(self._handle_note_deletion)
+        note.newNoteRequested.connect(self._new_note_from_signal)
+        note.show()
+        self.open_notes[note.note_id] = note
+
+        # Mutter ignores client-requested window positions during its
+        # initial placement phase on Wayland autostart launches — xcb
+        # loads cleanly via XWayland yet our move()/restoreGeometry calls
+        # in __init__ get overridden. Re-asserting position after the
+        # compositor has settled is what makes positions actually stick.
+        # Scoped tight to the failing case; other launch paths skip.
+        if _AUTOSTART_ON_WAYLAND and geometry_data is not None:
+            QTimer.singleShot(2000, note._reapply_initial_position)
+
+    def _new_note_from_signal(self, theme_name: str):
+        """Slot for StickyNote.newNoteRequested — creates note in same theme."""
+        self._create_new_note(theme=theme_name)
+
+    def _show_settings(self):
+        # Reuse the existing dialog if it's already open so multiple clicks
+        # don't stack windows.
+        if self._settings_dialog is not None and self._settings_dialog.isVisible():
+            self._settings_dialog.raise_()
+            self._settings_dialog.activateWindow()
+            return
+        dlg = SettingsDialog()
+        dlg.hideFromDockChanged.connect(self._apply_hide_from_dock)
+        dlg.finished.connect(lambda _r: setattr(self, "_settings_dialog", None))
+        self._settings_dialog = dlg
+        dlg.show()
+
+    def _show_about(self):
+        # Same reuse-once pattern as Settings — repeated clicks just refocus.
+        if self._about_dialog is not None and self._about_dialog.isVisible():
+            self._about_dialog.raise_()
+            self._about_dialog.activateWindow()
+            return
+        dlg = AboutDialog()
+        dlg.finished.connect(lambda _r: setattr(self, "_about_dialog", None))
+        self._about_dialog = dlg
+        dlg.show()
+
+    def _show_shortcuts(self):
+        # Same reuse-once pattern as Settings and About.
+        if self._shortcuts_dialog is not None and self._shortcuts_dialog.isVisible():
+            self._shortcuts_dialog.raise_()
+            self._shortcuts_dialog.activateWindow()
+            return
+        dlg = ShortcutsDialog()
+        dlg.finished.connect(lambda _r: setattr(self, "_shortcuts_dialog", None))
+        self._shortcuts_dialog = dlg
+        dlg.show()
+
+    def _show_all_notes(self):
+        if not self.open_notes:
+            self._create_new_note()
+            return
+        for note in self.open_notes.values():
+            note.show()
+            note.raise_()
+            note.activateWindow()
+
+    def _handle_note_deletion(self, note_id: str):
+        settings = QSettings(config.ORG_NAME, config.APP_NAME)
+        settings.beginGroup("notes")
+        settings.remove(note_id)
+        settings.endGroup()
+
+        self.open_notes.pop(note_id, None)
+        print(f"✓ Note {note_id} deleted")
+
+    def _load_notes(self):
+        settings = QSettings(config.ORG_NAME, config.APP_NAME)
+        settings.beginGroup("notes")
+        for note_id in settings.childGroups():
+            content   = settings.value(f"{note_id}/content", "")
+            theme     = settings.value(f"{note_id}/theme", config.DEFAULT_THEME)
+            collapsed = settings.value(f"{note_id}/collapsed", False, type=bool)
+            # New in this schema. Defaults False, so every existing note loads
+            # exactly as before — nothing becomes pinned on upgrade.
+            pinned    = settings.value(f"{note_id}/pinned", False, type=bool)
+
+            # New fields in this schema. Both default to None so legacy notes
+            # get the "smart default" behavior in StickyNote.__init__ —
+            # title is auto-derived from existing body content, and
+            # last_edited will be filled in at first save.
+            title       = settings.value(f"{note_id}/title", None)
+            last_edited = settings.value(f"{note_id}/last_edited", None)
+
+            # Prefer the QByteArray-encoded geometry (works on Wayland).
+            # Fall back to (x, y, w, h) ints for notes saved during the
+            # broken intermediate version where we wrote raw coords only.
+            geometry = settings.value(f"{note_id}/geometry")
+            if geometry is None:
+                x = settings.value(f"{note_id}/x")
+                y = settings.value(f"{note_id}/y")
+                w = settings.value(f"{note_id}/w")
+                h = settings.value(f"{note_id}/h")
+                if None not in (x, y, w, h):
+                    geometry = (int(x), int(y), int(w), int(h))
+
+            self._create_new_note(
+                note_id, content, geometry, theme, collapsed, title, last_edited,
+                pinned,
+            )
+        settings.endGroup()
