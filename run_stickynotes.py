@@ -2,6 +2,7 @@
 # run_stickynotes.py
 
 import os
+import signal
 import sys
 import time
 
@@ -73,6 +74,7 @@ _wait_for_xwayland_on_autostart()
 
 from PyQt6.QtWidgets import QApplication
 from PyQt6.QtNetwork import QLocalServer, QLocalSocket
+from PyQt6.QtCore import QTimer
 from stickynotes.tray_manager import TrayManager
 from stickynotes import config
 from stickynotes import utils
@@ -158,6 +160,15 @@ def main():
     app.setStyleSheet(utils.tooltip_stylesheet())
 
     tray = TrayManager(app)
+
+    # SIGTERM (logout, `kill`) would otherwise end the process without
+    # aboutToQuit, skipping the final save and blank-note cleanup. Qt's event
+    # loop blocks Python signal handlers, so a no-op timer lets them run.
+    signal.signal(signal.SIGTERM, lambda *_: app.quit())
+    signal.signal(signal.SIGINT, lambda *_: app.quit())
+    sig_timer = QTimer()
+    sig_timer.timeout.connect(lambda: None)
+    sig_timer.start(500)
     server = _start_instance_server(tray)  # noqa: F841 — must outlive app.exec()
     sys.exit(app.exec())
 

@@ -184,8 +184,12 @@ class TrayManager:
 
     @staticmethod
     def _is_blank(note) -> bool:
-        """Nothing typed and never renamed — not worth keeping."""
-        return note._title_is_default and not note.plain_text().strip()
+        """Nothing typed and never renamed — not worth keeping. A saved
+        blank note reloads with the stored default title, hence the second
+        check."""
+        return (not note.plain_text().strip()
+                and (note._title_is_default
+                     or note.title == config.DEFAULT_NOTE_TITLE))
 
     def quick_note(self):
         """Super+E. Opens a blank note centred and ready for typing; pressed
@@ -530,7 +534,16 @@ class TrayManager:
         settings = QSettings(config.ORG_NAME, config.APP_NAME)
         show = settings.value(config.SETTING_SHOW_ON_STARTUP, False, type=bool)
         settings.beginGroup("notes")
-        ids = settings.childGroups()
+        ids = []
+        for nid in settings.childGroups():
+            # Blank notes left behind by an unclean exit (no aboutToQuit).
+            title = settings.value(f"{nid}/title", None)
+            if (title in (None, "", config.DEFAULT_NOTE_TITLE)
+                    and not self._plain_text_of_saved(
+                        nid, settings.value(f"{nid}/content", ""), None).strip()):
+                settings.remove(nid)
+                continue
+            ids.append(nid)
         hidden = {nid: settings.value(f"{nid}/hidden", False, type=bool) for nid in ids}
         settings.endGroup()
         for nid in ids:
