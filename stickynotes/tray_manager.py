@@ -4,10 +4,12 @@ import os
 import sys
 
 from PyQt6.QtWidgets import QApplication, QSystemTrayIcon, QMenu
-from PyQt6.QtGui import QAction, QGuiApplication
+from PyQt6.QtGui import QAction, QGuiApplication, QTextDocument
 from PyQt6.QtCore import QSettings, QTimer
 from .note_window import StickyNote, SettingsDialog, AboutDialog, ShortcutsDialog
+from .note_list import NoteListWindow, NoteEntry
 from . import autostart
+from . import backup
 from . import utils
 from . import config
 
@@ -27,7 +29,12 @@ class TrayManager:
 
     def __init__(self, app: QApplication):
         self.app = app
+        # Only notes that currently have a window. Hidden notes live solely in
+        # QSettings and get a window when opened — so hundreds of saved notes
+        # cost nothing until they're actually shown.
         self.open_notes = {}
+        self._plain_text_cache = {}   # note_id -> (last_edited, plain text)
+        self._note_list = None
         self._settings_dialog = None
         self._about_dialog = None
         self._shortcuts_dialog = None
@@ -38,6 +45,7 @@ class TrayManager:
         self.app.aboutToQuit.connect(self._save_all_notes)
 
         self._setup_tray_icon()
+        is_autostart = "--autostart" in sys.argv
         self._load_notes()
 
         # Decide whether to show a starter note when no notes were restored.
@@ -49,12 +57,11 @@ class TrayManager:
         # The autostart case is the important one: without this gate, every
         # login on an empty state would flash up an unwanted blank note —
         # the exact "gets in your way" behavior the app is positioned against.
-        if not self.open_notes:
+        if not self._note_ids():
             settings = QSettings(config.ORG_NAME, config.APP_NAME)
             is_first_ever = not settings.value(
                 "first_launch_completed", False, type=bool
             )
-            is_autostart = "--autostart" in sys.argv
 
             if is_first_ever:
                 self._create_welcome_note()
@@ -73,6 +80,10 @@ class TrayManager:
             # else: autostart with no saved notes → stay silent in the tray.
 
             settings.setValue("first_launch_completed", True)
+        elif not is_autostart:
+            # A manual launch (app menu, Super+E) means "I want my notes":
+            # open the list rather than leaving only a tray icon.
+            QTimer.singleShot(0, self.show_note_list)
 
         # Self-heal the autostart entry on every launch. If the user enabled
         # autostart on an older version with a different Exec format (e.g.
@@ -85,6 +96,132 @@ class TrayManager:
                 autostart.set_enabled(True)
             except OSError:
                 pass  # leave the stale file rather than crash on startup
+
+        backup.run_daily_backup()
+        self._backup_timer = QTimer(self.app)
+        self._backup_timer.setInterval(config.BACKUP_CHECK_INTERVAL_MS)
+        self._backup_timer.timeout.connect(backup.run_daily_backup)
+        self._backup_timer.start()
+
+    # ------------------------------------------------------------------
+    # Note records (shown or hidden)
+    # ------------------------------------------------------------------
+
+    def _note_ids(self) -> list:
+        settings = QSettings(config.ORG_NAME, config.APP_NAME)
+        settings.beginGroup("notes")
+        ids = settings.childGroups()
+        settings.endGroup()
+        # A brand-new note may not have hit its first save yet.
+        return ids + [nid for nid in self.open_notes if nid not in ids]
+
+    def _plain_text_of_saved(self, note_id, content, last_edited) -> str:
+        cached = self._plain_text_cache.get(note_id)
+        if cached and cached[0] == last_edited:
+            return cached[1]
+        if content and content.strip().startswith("<"):
+            doc = QTextDocument()
+            doc.setHtml(content)
+            text = doc.toPlainText()
+        else:
+            text = content or ""
+        self._plain_text_cache[note_id] = (last_edited, text)
+        return text
+
+    def note_entries(self) -> list:
+        """Every note, shown or hidden, newest-edited first."""
+        entries = []
+        settings = QSettings(config.ORG_NAME, config.APP_NAME)
+        settings.beginGroup("notes")
+        for nid in self._note_ids():
+            note = self.open_notes.get(nid)
+            if note is not None:
+                entries.append(NoteEntry(
+                    nid, note.title or config.DEFAULT_NOTE_TITLE,
+                    note.last_edited or "", note.plain_text(), True,
+                ))
+                continue
+            last_edited = settings.value(f"{nid}/last_edited", "") or ""
+            text = self._plain_text_of_saved(
+                nid, settings.value(f"{nid}/content", ""), last_edited
+            )
+            title = settings.value(f"{nid}/title", None) or (
+                text.strip().splitlines()[0][:config.MAX_TITLE_LENGTH]
+                if text.strip() else config.DEFAULT_NOTE_TITLE
+            )
+            entries.append(NoteEntry(nid, title, last_edited, text, False))
+        settings.endGroup()
+        entries.sort(key=lambda e: e.last_edited, reverse=True)
+        return entries
+
+    def _set_hidden_flag(self, note_id: str, hidden: bool):
+        settings = QSettings(config.ORG_NAME, config.APP_NAME)
+        settings.setValue(f"notes/{note_id}/hidden", hidden)
+
+    def open_note(self, note_id: str):
+        """Show a note (creating its window if it's hidden) and focus it."""
+        note = self.open_notes.get(note_id)
+        if note is None:
+            settings = QSettings(config.ORG_NAME, config.APP_NAME)
+            settings.beginGroup("notes")
+            known = note_id in settings.childGroups()
+            settings.endGroup()
+            if not known:
+                self._refresh_note_list()
+                return
+            self._create_note_from_settings(note_id)
+            self._set_hidden_flag(note_id, False)
+            note = self.open_notes[note_id]
+        note.show()
+        note.raise_()
+        note.activateWindow()
+        self._refresh_note_list()
+
+    def hide_note(self, note_id: str):
+        """Close a note's window but keep the note."""
+        note = self.open_notes.pop(note_id, None)
+        if note is None:
+            return
+        note._hidden = True
+        note.close()          # closeEvent saves, now with hidden=True
+        note.deleteLater()
+        self._refresh_note_list()
+
+    def _hide_all_notes(self):
+        for nid in list(self.open_notes):
+            self.hide_note(nid)
+
+    # ------------------------------------------------------------------
+    # Note list window / IPC
+    # ------------------------------------------------------------------
+
+    def show_note_list(self):
+        if self._note_list is None:
+            self._note_list = NoteListWindow(self.note_entries)
+            self._note_list.showRequested.connect(self.open_note)
+            self._note_list.hideRequested.connect(self.hide_note)
+            self._note_list.newNoteRequested.connect(
+                lambda: self._create_new_note()
+            )
+        self._note_list.present()
+
+    def toggle_note_list(self):
+        lst = self._note_list
+        if lst is not None and lst.isVisible() and lst.isActiveWindow():
+            lst.hide()
+        else:
+            self.show_note_list()
+
+    def _refresh_note_list(self):
+        if self._note_list is not None and self._note_list.isVisible():
+            self._note_list.refresh()
+
+    def handle_message(self, message: str):
+        """A second launch forwarded its request here (see run_stickynotes)."""
+        if message == "toggle-list":
+            self.toggle_note_list()
+        else:
+            self.show_note_list()
 
     def _hide_from_dock_enabled(self) -> bool:
         """The effective dock preference for this session.
@@ -178,9 +315,18 @@ class TrayManager:
         new_note_action.triggered.connect(lambda _checked=False: self._create_new_note())
         self.menu.addAction(new_note_action)
 
-        show_all_action = QAction("Show All Notes", parent=self.menu)
+        list_action = QAction("Tất cả note…", parent=self.menu)
+        list_action.triggered.connect(self.show_note_list)
+        self.menu.addAction(list_action)
+
+        show_all_action = QAction("Hiện tất cả", parent=self.menu)
         show_all_action.triggered.connect(self._show_all_notes)
         self.menu.addAction(show_all_action)
+
+        hide_all_action = QAction("Ẩn tất cả", parent=self.menu)
+        hide_all_action.triggered.connect(self._hide_all_notes)
+        hide_all_action.setEnabled(bool(self.open_notes))
+        self.menu.addAction(hide_all_action)
 
         # "Show Note ▶" submenu — Qt renders the arrow automatically.
         show_note_menu = self.menu.addMenu("Show Note")
@@ -207,19 +353,15 @@ class TrayManager:
         self.menu.addAction(quit_action)
 
     def _populate_show_note_submenu(self, submenu):
-        """Fill the 'Show Note' submenu with one entry per open note, sorted
-        by last_edited descending. Empty state shows a single disabled hint."""
-        if not self.open_notes:
+        """Fill the 'Show Note' submenu with the most recently edited notes,
+        shown or hidden. The full set lives in the note list window."""
+        notes = self.note_entries()
+        if not notes:
             empty = QAction("(no saved notes)", parent=submenu)
             empty.setEnabled(False)
             submenu.addAction(empty)
             return
 
-        notes = sorted(
-            self.open_notes.values(),
-            key=lambda n: n.last_edited or "",
-            reverse=True,
-        )
         cap = max(0, int(config.TRAY_MENU_NOTE_LIMIT))
         shown = notes[:cap] if cap else notes
         for note in shown:
@@ -227,26 +369,19 @@ class TrayManager:
             # Defensive elide so a rogue long title can't blow out the menu.
             if len(title) > config.MAX_TITLE_LENGTH:
                 title = title[: config.MAX_TITLE_LENGTH - 1] + "…"
-            action = QAction(title, parent=submenu)
+            action = QAction(("● " if note.visible else "○ ") + title, parent=submenu)
             # Bind note_id at lambda-creation time so the closure doesn't
             # capture the loop variable's final value.
             action.triggered.connect(
-                lambda _checked=False, nid=note.note_id: self._focus_note(nid)
+                lambda _checked=False, nid=note.note_id: self.open_note(nid)
             )
             submenu.addAction(action)
         hidden = len(notes) - len(shown)
         if hidden > 0:
-            more = QAction(f"+{hidden} more…", parent=submenu)
-            more.setEnabled(False)
+            submenu.addSeparator()
+            more = QAction(f"+{hidden} note khác — mở danh sách…", parent=submenu)
+            more.triggered.connect(self.show_note_list)
             submenu.addAction(more)
-
-    def _focus_note(self, note_id: str):
-        note = self.open_notes.get(note_id)
-        if note is None:
-            return
-        note.show()
-        note.raise_()
-        note.activateWindow()
 
     def _create_new_note(
         self,
@@ -266,8 +401,10 @@ class TrayManager:
         )
         note.noteDeleted.connect(self._handle_note_deletion)
         note.newNoteRequested.connect(self._new_note_from_signal)
+        note.hideRequested.connect(self.hide_note)
         note.show()
         self.open_notes[note.note_id] = note
+        self._refresh_note_list()
 
         # Mutter ignores client-requested window positions during its
         # initial placement phase on Wayland autostart launches — xcb
@@ -318,13 +455,12 @@ class TrayManager:
         dlg.show()
 
     def _show_all_notes(self):
-        if not self.open_notes:
+        ids = self._note_ids()
+        if not ids:
             self._create_new_note()
             return
-        for note in self.open_notes.values():
-            note.show()
-            note.raise_()
-            note.activateWindow()
+        for nid in ids:
+            self.open_note(nid)
 
     def _handle_note_deletion(self, note_id: str):
         settings = QSettings(config.ORG_NAME, config.APP_NAME)
@@ -333,40 +469,57 @@ class TrayManager:
         settings.endGroup()
 
         self.open_notes.pop(note_id, None)
+        self._plain_text_cache.pop(note_id, None)
+        self._refresh_note_list()
         print(f"✓ Note {note_id} deleted")
 
     def _load_notes(self):
+        """Restore note windows at launch. With "show notes on startup" off
+        (the default) nothing is restored and every note is marked hidden, so
+        the list and tray menu agree with what's on screen."""
+        settings = QSettings(config.ORG_NAME, config.APP_NAME)
+        show = settings.value(config.SETTING_SHOW_ON_STARTUP, False, type=bool)
+        settings.beginGroup("notes")
+        ids = settings.childGroups()
+        hidden = {nid: settings.value(f"{nid}/hidden", False, type=bool) for nid in ids}
+        settings.endGroup()
+        for nid in ids:
+            if show and not hidden[nid]:
+                self._create_note_from_settings(nid)
+            elif not hidden[nid]:
+                self._set_hidden_flag(nid, True)
+
+    def _create_note_from_settings(self, note_id: str):
         settings = QSettings(config.ORG_NAME, config.APP_NAME)
         settings.beginGroup("notes")
-        for note_id in settings.childGroups():
-            content   = settings.value(f"{note_id}/content", "")
-            theme     = settings.value(f"{note_id}/theme", config.DEFAULT_THEME)
-            collapsed = settings.value(f"{note_id}/collapsed", False, type=bool)
-            # New in this schema. Defaults False, so every existing note loads
-            # exactly as before — nothing becomes pinned on upgrade.
-            pinned    = settings.value(f"{note_id}/pinned", False, type=bool)
+        content   = settings.value(f"{note_id}/content", "")
+        theme     = settings.value(f"{note_id}/theme", config.DEFAULT_THEME)
+        collapsed = settings.value(f"{note_id}/collapsed", False, type=bool)
+        # New in this schema. Defaults False, so every existing note loads
+        # exactly as before — nothing becomes pinned on upgrade.
+        pinned    = settings.value(f"{note_id}/pinned", False, type=bool)
 
-            # New fields in this schema. Both default to None so legacy notes
-            # get the "smart default" behavior in StickyNote.__init__ —
-            # title is auto-derived from existing body content, and
-            # last_edited will be filled in at first save.
-            title       = settings.value(f"{note_id}/title", None)
-            last_edited = settings.value(f"{note_id}/last_edited", None)
+        # New fields in this schema. Both default to None so legacy notes
+        # get the "smart default" behavior in StickyNote.__init__ —
+        # title is auto-derived from existing body content, and
+        # last_edited will be filled in at first save.
+        title       = settings.value(f"{note_id}/title", None)
+        last_edited = settings.value(f"{note_id}/last_edited", None)
 
-            # Prefer the QByteArray-encoded geometry (works on Wayland).
-            # Fall back to (x, y, w, h) ints for notes saved during the
-            # broken intermediate version where we wrote raw coords only.
-            geometry = settings.value(f"{note_id}/geometry")
-            if geometry is None:
-                x = settings.value(f"{note_id}/x")
-                y = settings.value(f"{note_id}/y")
-                w = settings.value(f"{note_id}/w")
-                h = settings.value(f"{note_id}/h")
-                if None not in (x, y, w, h):
-                    geometry = (int(x), int(y), int(w), int(h))
-
-            self._create_new_note(
-                note_id, content, geometry, theme, collapsed, title, last_edited,
-                pinned,
-            )
+        # Prefer the QByteArray-encoded geometry (works on Wayland).
+        # Fall back to (x, y, w, h) ints for notes saved during the
+        # broken intermediate version where we wrote raw coords only.
+        geometry = settings.value(f"{note_id}/geometry")
+        if geometry is None:
+            x = settings.value(f"{note_id}/x")
+            y = settings.value(f"{note_id}/y")
+            w = settings.value(f"{note_id}/w")
+            h = settings.value(f"{note_id}/h")
+            if None not in (x, y, w, h):
+                geometry = (int(x), int(y), int(w), int(h))
         settings.endGroup()
+
+        self._create_new_note(
+            note_id, content, geometry, theme, collapsed, title, last_edited,
+            pinned,
+        )

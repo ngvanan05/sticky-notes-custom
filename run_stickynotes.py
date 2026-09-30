@@ -72,14 +72,65 @@ def _wait_for_xwayland_on_autostart():
 _wait_for_xwayland_on_autostart()
 
 from PyQt6.QtWidgets import QApplication
+from PyQt6.QtNetwork import QLocalServer, QLocalSocket
 from stickynotes.tray_manager import TrayManager
 from stickynotes import config
 from stickynotes import utils
 
 
+def _launch_message() -> str:
+    """What this launch asks of the (possibly already running) app."""
+    if "--toggle-list" in sys.argv:
+        return "toggle-list"
+    if "--autostart" in sys.argv:
+        return ""          # login autostart: never pop anything up
+    return "list"
+
+
+def _forward_to_running_instance(message: str) -> bool:
+    """Hand the request to an already-running app. True if one answered."""
+    sock = QLocalSocket()
+    sock.connectToServer(config.SINGLE_INSTANCE_SERVER)
+    if not sock.waitForConnected(500):
+        return False
+    sock.write((message + "\n").encode())
+    sock.waitForBytesWritten(500)
+    sock.disconnectFromServer()
+    return True
+
+
+def _start_instance_server(tray: TrayManager) -> QLocalServer:
+    # A crashed previous run can leave a stale socket file behind; nothing
+    # answered on it (checked above), so it's safe to remove.
+    QLocalServer.removeServer(config.SINGLE_INSTANCE_SERVER)
+    server = QLocalServer()
+    server.setSocketOptions(QLocalServer.SocketOption.UserAccessOption)
+    if not server.listen(config.SINGLE_INSTANCE_SERVER):
+        print(f"[stickynotes] single-instance server failed: {server.errorString()}",
+              file=sys.stderr, flush=True)
+
+    def on_connection():
+        while server.hasPendingConnections():
+            conn = server.nextPendingConnection()
+            if conn.bytesAvailable() or conn.waitForReadyRead(500):
+                message = bytes(conn.readAll()).decode(errors="ignore").strip()
+                if message:
+                    tray.handle_message(message)
+            conn.disconnectFromServer()
+            conn.deleteLater()
+
+    server.newConnection.connect(on_connection)
+    return server
+
+
 def main():
     """Main function to initialize and run the application."""
     app = QApplication(sys.argv)
+
+    # One app per session: a second launch (app menu, Super+E, autostart
+    # while already running) only forwards its request and exits.
+    if _forward_to_running_instance(_launch_message()):
+        sys.exit(0)
 
     # Diagnostic: log the actual platform Qt loaded. Useful for spotting
     # autostart-on-Wayland regressions — if this prints "wayland" instead
@@ -104,7 +155,8 @@ def main():
     # more are ever added, concatenate rather than overwriting this one.
     app.setStyleSheet(utils.tooltip_stylesheet())
 
-    _ = TrayManager(app)
+    tray = TrayManager(app)
+    server = _start_instance_server(tray)  # noqa: F841 — must outlive app.exec()
     sys.exit(app.exec())
 
 

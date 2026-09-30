@@ -58,6 +58,18 @@ SHADOW_PANEL          = (16, 4, 80)
 # of its windows is listed, so hiding only some notes would achieve nothing.
 SETTING_HIDE_FROM_DOCK = "hide_from_dock"
 
+# App-global: when False (default), launching the app restores no note windows
+# — notes stay hidden until opened from the note list or the tray menu.
+SETTING_SHOW_ON_STARTUP = "show_notes_on_startup"
+
+# Daily backups of the settings file, kept next to it in backups/.
+BACKUP_KEEP_DAYS = 7
+BACKUP_CHECK_INTERVAL_MS = 60 * 60 * 1000   # re-check hourly so long uptimes still get a daily copy
+
+# Single-instance IPC. A second launch hands its request to the running app
+# over this local socket instead of opening a duplicate set of windows.
+SINGLE_INSTANCE_SERVER = "stickynotes-custom"
+
 # Bound shortcuts — single source of truth for every QShortcut the app installs.
 #
 # Consumed by StickyNote._setup_shortcuts (which binds them), FormatBar (which
@@ -68,6 +80,7 @@ SETTING_HIDE_FROM_DOCK = "hide_from_dock"
 # The formatting keys match FormatBar button attribute names (bold_btn -> "bold").
 SHORTCUTS = {
     "new_note":  "Ctrl+N",
+    "hide_note": "Ctrl+H",
     "bold":      "Ctrl+B",
     "italic":    "Ctrl+I",
     "underline": "Ctrl+U",
@@ -86,6 +99,7 @@ SHORTCUTS = {
 SHORTCUT_REFERENCE = [
     ("Notes", [
         (SHORTCUTS["new_note"],     "New note"),
+        (SHORTCUTS["hide_note"],    "Hide note (keeps it — reopen from the note list)"),
         ("Double-click title bar",  "Collapse or expand a note"),
         ("Click the title",         "Rename a note"),
         ("Drag any edge or corner", "Resize a note"),

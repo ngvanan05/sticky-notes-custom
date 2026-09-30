@@ -21,6 +21,7 @@ from . import __version__
 from . import config
 from . import utils
 from . import autostart
+from . import backup
 from . import xwm
 from .widgets import FloatingButton
 
@@ -766,6 +767,7 @@ class DragHandle(QWidget):
 class TitleBar(QWidget):
     newNoteRequested = pyqtSignal()
     optionsRequested = pyqtSignal()
+    hideRequested = pyqtSignal()
     titleCommitted = pyqtSignal(str)
     pinToggled = pyqtSignal(bool)              # emits the new pinned state
 
@@ -802,6 +804,17 @@ class TitleBar(QWidget):
         self.drag_handle = DragHandle(self)
         self.drag_handle.title_widget.committed.connect(self.titleCommitted.emit)
         layout.addWidget(self.drag_handle)
+
+        # Hide closes the window but keeps the note; it comes back from the
+        # note list or the tray menu.
+        self.hide_btn = FloatingButton(
+            "–",
+            tone=FloatingButton.Tone.TITLE_BAR,
+            font_css="font-size: 14pt;",
+            tooltip=f"Ẩn note ({config.SHORTCUTS['hide_note']})",
+        )
+        self.hide_btn.clicked.connect(self.hideRequested.emit)
+        layout.addWidget(self.hide_btn)
 
         # Pin sits left of the overflow button. Checkable so FloatingButton's
         # :checked background carries the state — pinning is a persistent
@@ -867,7 +880,8 @@ class TitleBar(QWidget):
         self._btn_color = btn_color
         self._rebuild_bar_style()
         FloatingButton.apply_theme_to_all(
-            (self.add_btn, self.pin_btn, self.opts_btn), btn_color, is_dark_theme
+            (self.add_btn, self.hide_btn, self.pin_btn, self.opts_btn),
+            btn_color, is_dark_theme
         )
         # Painted thumbtack, recolored to match the current btn_color — same
         # approach FormatBar uses for the bullet icon.
@@ -1040,6 +1054,7 @@ class StickyNote(QWidget):
     noteDeleted = pyqtSignal(str)
     newNoteRequested = pyqtSignal(str)        # emits theme_name
     titleChanged = pyqtSignal(str, str)        # emits (note_id, new_title)
+    hideRequested = pyqtSignal(str)            # emits note_id
 
     def __init__(
         self,
@@ -1062,6 +1077,9 @@ class StickyNote(QWidget):
         # this together with app_id to track per-window placement memory.
         self.setWindowTitle("Sticky Note")
         self._is_being_deleted = False
+        # Set by TrayManager just before it closes the window on hide, so the
+        # final save records the note as hidden.
+        self._hidden = False
         self._theme_name = theme
         self._is_pinned = bool(pinned)
         self._hide_from_dock = bool(hide_from_dock)
@@ -1263,6 +1281,9 @@ class StickyNote(QWidget):
             lambda: self.newNoteRequested.emit(self._theme_name)
         )
         self.title_bar.optionsRequested.connect(self._show_options_panel)
+        self.title_bar.hideRequested.connect(
+            lambda: self.hideRequested.emit(self.note_id)
+        )
         self.title_bar.titleCommitted.connect(self._on_title_committed)
         bg_layout.addWidget(self.title_bar)
 
@@ -1336,6 +1357,10 @@ class StickyNote(QWidget):
         new_sc.activated.connect(
             lambda: self.newNoteRequested.emit(self._theme_name)
         )
+
+        hide_sc = QShortcut(QKeySequence(config.SHORTCUTS["hide_note"]), self)
+        hide_sc.setContext(Qt.ShortcutContext.WindowShortcut)
+        hide_sc.activated.connect(lambda: self.hideRequested.emit(self.note_id))
 
     def _setup_autosave(self):
         self._autosave_timer = QTimer(self)
@@ -1938,6 +1963,9 @@ class StickyNote(QWidget):
     def last_edited(self) -> str:
         return self._last_edited
 
+    def plain_text(self) -> str:
+        return self.text_edit.toPlainText()
+
     def _save(self):
         if self._is_being_deleted:
             return
@@ -1953,6 +1981,7 @@ class StickyNote(QWidget):
         settings.setValue(f"{self.note_id}/title",       self._title)
         settings.setValue(f"{self.note_id}/last_edited", self._last_edited)
         settings.setValue(f"{self.note_id}/pinned",      self._is_pinned)
+        settings.setValue(f"{self.note_id}/hidden",      self._hidden)
         settings.endGroup()
 
     def closeEvent(self, event):
@@ -2186,6 +2215,23 @@ class SettingsDialog(QDialog):
         self.autostart_cb.toggled.connect(self._on_autostart_toggled)
         layout.addWidget(self.autostart_cb)
 
+        self.show_on_startup_cb = QCheckBox("Hiện note khi khởi động")
+        self.show_on_startup_cb.setChecked(
+            QSettings(config.ORG_NAME, config.APP_NAME).value(
+                config.SETTING_SHOW_ON_STARTUP, False, type=bool
+            )
+        )
+        self.show_on_startup_cb.toggled.connect(self._on_show_on_startup_toggled)
+        layout.addWidget(self.show_on_startup_cb)
+
+        show_on_startup_note = QLabel(
+            "Bật: mở lại những note đang hiện lúc tắt app. Tắt: khởi động "
+            "không hiện note nào, mở note từ danh sách “Tất cả note”."
+        )
+        show_on_startup_note.setWordWrap(True)
+        show_on_startup_note.setStyleSheet("color: #888; font-size: 9pt;")
+        layout.addWidget(show_on_startup_note)
+
         self.hide_dock_cb = QCheckBox("Hide notes from the dock and taskbar")
         settings = QSettings(config.ORG_NAME, config.APP_NAME)
         self.hide_dock_cb.setChecked(
@@ -2219,6 +2265,17 @@ class SettingsDialog(QDialog):
             self._disable_hide_dock(
                 "Unavailable: hiding from the dock needs X11 or XWayland."
             )
+
+        backup_note = QLabel(
+            f"Sao lưu mỗi ngày (giữ {config.BACKUP_KEEP_DAYS} bản) tại: "
+            f"{backup.backup_dir()}"
+        )
+        backup_note.setWordWrap(True)
+        backup_note.setTextInteractionFlags(
+            Qt.TextInteractionFlag.TextSelectableByMouse
+        )
+        backup_note.setStyleSheet("color: #888; font-size: 9pt;")
+        layout.addWidget(backup_note)
 
         self.status = QLabel("")
         self.status.setStyleSheet("color: #cc0000; font-size: 9pt;")
@@ -2258,6 +2315,11 @@ class SettingsDialog(QDialog):
         settings.setValue(config.SETTING_HIDE_FROM_DOCK, checked)
         settings.sync()
         self.hideFromDockChanged.emit(checked)
+
+    def _on_show_on_startup_toggled(self, checked: bool):
+        settings = QSettings(config.ORG_NAME, config.APP_NAME)
+        settings.setValue(config.SETTING_SHOW_ON_STARTUP, checked)
+        settings.sync()
 
     def _on_autostart_toggled(self, checked: bool):
         try:
