@@ -105,6 +105,7 @@ SHORTCUT_REFERENCE = [
         ("Drag any edge or corner", "Resize a note"),
     ]),
     ("Formatting", [
+        ("Ctrl+Shift+V",         "Paste as plain text"),
         (SHORTCUTS["bold"],      "Bold"),
         (SHORTCUTS["italic"],    "Italic"),
         (SHORTCUTS["underline"], "Underline"),

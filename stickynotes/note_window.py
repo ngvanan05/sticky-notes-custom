@@ -125,6 +125,17 @@ class NoteTextEdit(QTextEdit):
         mods = event.modifiers()
         cursor = self.textCursor()
 
+        # Ctrl+Shift+V — paste as plain text, taking on the note's own
+        # formatting instead of the source's fonts/colours/sizes.
+        if (key == Qt.Key.Key_V
+                and mods == (Qt.KeyboardModifier.ControlModifier
+                             | Qt.KeyboardModifier.ShiftModifier)):
+            text = QApplication.clipboard().text()
+            if text:
+                self.insertPlainText(text)
+                self.ensureCursorVisible()
+            return
+
         # Tab / Shift+Tab — sublist nesting (only inside a list)
         if key in (Qt.Key.Key_Tab, Qt.Key.Key_Backtab) and cursor.currentList():
             increase = key == Qt.Key.Key_Tab and not (mods & Qt.KeyboardModifier.ShiftModifier)
@@ -935,7 +946,7 @@ class FormatBar(QWidget):
     checklistClicked = pyqtSignal()
 
     # Defaults — buttons scale around these via apply_size()
-    BTN_MIN, BTN_DEFAULT, BTN_MAX = 24, 30, 44
+    BTN_MIN, BTN_DEFAULT, BTN_MAX = 18, 22, 26
 
     def __init__(self, parent=None):
         super().__init__(parent)
@@ -1040,7 +1051,7 @@ class FormatBar(QWidget):
         FloatingButton.apply_theme_to_all(self._buttons(), btn_color, is_dark_theme)
 
         # Painted list icons, recolored to match the current btn_color
-        icon_px = max(14, int(self._btn_size * 0.7))
+        icon_px = max(12, int(self._btn_size * 0.65))
         self.bullet_btn.setIcon(utils.create_bullet_list_icon(btn_color, icon_px))
         self.bullet_btn.setIconSize(QSize(icon_px, icon_px))
         self.checklist_btn.setIcon(utils.create_checklist_icon(btn_color, icon_px))
@@ -1925,8 +1936,8 @@ class StickyNote(QWidget):
         super().resizeEvent(event)
         # Scale format-bar buttons proportionally to note width
         if hasattr(self, "format_bar"):
-            # 30px buttons at ~280px window; clamped by FormatBar to [24, 44]
-            btn = int(self.width() / 9.5)
+            # 22px buttons at ~280px window; clamped by FormatBar to [18, 26]
+            btn = int(self.width() / 13)
             self.format_bar.apply_size(btn)
         # Save size after the user finishes resizing
         if hasattr(self, "_save_debounce") and not self._is_being_deleted:
