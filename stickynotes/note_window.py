@@ -880,7 +880,7 @@ class TitleBar(QWidget):
         self.add_btn = FloatingButton(
             "+",
             tone=FloatingButton.Tone.TITLE_BAR,
-            font_css="font-size: 13pt;",
+            font_css="font-size: 11pt;",
             tooltip="New note",
         )
         self.add_btn.clicked.connect(self.newNoteRequested.emit)
@@ -895,7 +895,7 @@ class TitleBar(QWidget):
         self.hide_btn = FloatingButton(
             "–",
             tone=FloatingButton.Tone.TITLE_BAR,
-            font_css="font-size: 11pt;",
+            font_css="font-size: 10pt;",
             tooltip=f"Ẩn note ({config.SHORTCUTS['hide_note']})",
         )
         self.hide_btn.clicked.connect(self.hideRequested.emit)
@@ -928,7 +928,7 @@ class TitleBar(QWidget):
         self.opts_btn = FloatingButton(
             "•••",
             tone=FloatingButton.Tone.TITLE_BAR,
-            font_css="font-size: 8pt;",
+            font_css="font-size: 7pt;",
             tooltip="Options",
         )
         self.opts_btn.clicked.connect(self.optionsRequested.emit)
