@@ -18,6 +18,14 @@
 
 from __future__ import annotations
 
+from PyQt6.QtWidgets import QApplication
+
+
+def _on_x11() -> bool:
+    # winId() is only an X window id under the xcb platform; on anything else
+    # (offscreen, native Wayland) talking to the X server would be wrong.
+    return QApplication.platformName() == "xcb"
+
 
 # EWMH _NET_WM_STATE atoms we manage. Both are per-window states the window
 # manager owns; we ask it to change them rather than setting them ourselves.
@@ -42,6 +50,8 @@ def _send_wm_state(widget, atom_names, enabled: bool) -> bool:
     fact clears _NET_WM_STATE entirely on unmap. See set_initial_wm_states for
     the before-first-map path, and StickyNote.showEvent for re-assertion.
     """
+    if not _on_x11():
+        return False
     try:
         from Xlib import X, display
         from Xlib.protocol import event
@@ -121,6 +131,8 @@ def set_initial_wm_states(widget, above: bool = False,
     Replaces the whole property, so every desired state must be passed at once
     — hence the flags rather than one call per state.
     """
+    if not _on_x11():
+        return False
     try:
         from Xlib import Xatom, display
     except ImportError:
@@ -166,6 +178,8 @@ def mark_position_user_requested(widget) -> bool:
     positions explicitly — verified for both the move() and restoreGeometry()
     paths — and this function is only called when geometry_data is not None,
     i.e. exactly those cases. It re-asserts flags Qt has already set."""
+    if not _on_x11():
+        return False
     try:
         from Xlib import Xutil, display
     except ImportError:

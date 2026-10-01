@@ -1,6 +1,8 @@
 # stickynotes/tray_manager.py
 
+import html
 import os
+import re
 import sys
 
 from PyQt6.QtWidgets import QApplication, QSystemTrayIcon, QMenu
@@ -10,6 +12,7 @@ from .note_window import StickyNote, SettingsDialog, AboutDialog, ShortcutsDialo
 from .note_list import NoteListWindow, NoteEntry
 from . import autostart
 from . import backup
+from . import links
 from . import utils
 from . import config
 
@@ -144,17 +147,19 @@ class TrayManager:
                 entries.append(NoteEntry(
                     nid, note.title or config.DEFAULT_NOTE_TITLE,
                     note.last_edited or "", note.plain_text(), True,
+                    " ".join(links.hrefs_in(note.text_edit.document())),
                 ))
                 continue
             last_edited = settings.value(f"{nid}/last_edited", "") or ""
-            text = self._plain_text_of_saved(
-                nid, settings.value(f"{nid}/content", ""), last_edited
-            )
+            content = settings.value(f"{nid}/content", "") or ""
+            text = self._plain_text_of_saved(nid, content, last_edited)
+            hrefs = " ".join(html.unescape(h) for h in
+                             re.findall(r'href="([^"]*)"', content))
             title = settings.value(f"{nid}/title", None) or (
                 text.strip().splitlines()[0][:config.MAX_TITLE_LENGTH]
                 if text.strip() else config.DEFAULT_NOTE_TITLE
             )
-            entries.append(NoteEntry(nid, title, last_edited, text, False))
+            entries.append(NoteEntry(nid, title, last_edited, text, False, hrefs))
         settings.endGroup()
         entries.sort(key=lambda e: e.last_edited, reverse=True)
         return entries

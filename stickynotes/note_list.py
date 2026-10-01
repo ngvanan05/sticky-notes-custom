@@ -30,6 +30,7 @@ class NoteEntry:
     last_edited: str   # ISO-8601, UTC
     text: str          # plain-text body
     visible: bool
+    links: str = ""    # link addresses, searchable but not shown
 
 
 def fold(s: str) -> str:
@@ -169,7 +170,7 @@ class NoteListWindow(QWidget):
             item.setToolTip(0, "Đang hiện" if e.visible else "Đang ẩn")
             item.setToolTip(2, e.text[:500])
             self.tree.addTopLevelItem(item)
-            self._search_keys[e.note_id] = fold(f"{e.title}\n{e.text}")
+            self._search_keys[e.note_id] = fold(f"{e.title}\n{e.text}\n{e.links}")
             if e.note_id == keep_id:
                 restore = item
         self.tree.setSortingEnabled(True)

@@ -158,6 +158,29 @@ def create_pin_icon(color: str, size: int = 24, filled: bool = True) -> QIcon:
     return QIcon(pm)
 
 
+def create_link_icon(color: str, size: int = 24) -> QIcon:
+    """Two interlocking chain links at 45°. Painted for the same reason as
+    the pin icon: 🔗 resolves to a colour emoji that ignores the theme."""
+    pm = QPixmap(size, size)
+    pm.fill(Qt.GlobalColor.transparent)
+    p = QPainter(pm)
+    p.setRenderHint(QPainter.RenderHint.Antialiasing)
+    pen = QPen(QColor(color))
+    pen.setWidthF(max(1.4, size * 0.1))
+    pen.setCapStyle(Qt.PenCapStyle.RoundCap)
+    p.setPen(pen)
+    p.setBrush(Qt.BrushStyle.NoBrush)
+
+    p.translate(size / 2, size / 2)
+    p.rotate(-45)
+    w, h = size * 0.46, size * 0.28
+    gap = size * 0.14
+    p.drawRoundedRect(QRectF(-w + gap / 2 - w * 0.15, -h / 2, w, h), h / 2, h / 2)
+    p.drawRoundedRect(QRectF(-gap / 2 + w * 0.15, -h / 2, w, h), h / 2, h / 2)
+    p.end()
+    return QIcon(pm)
+
+
 def tooltip_stylesheet() -> str:
     """App-wide QToolTip styling, built from the config tokens.
 

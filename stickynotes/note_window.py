@@ -5,7 +5,8 @@ from datetime import datetime, timezone
 from PyQt6.QtWidgets import (
     QWidget, QVBoxLayout, QHBoxLayout, QGridLayout, QTextEdit, QPushButton,
     QLabel, QLineEdit, QStackedLayout, QSizePolicy, QGraphicsDropShadowEffect,
-    QApplication, QDialog, QCheckBox, QFrame, QSystemTrayIcon,
+    QApplication, QDialog, QCheckBox, QFrame, QSystemTrayIcon, QToolTip,
+    QFormLayout, QDialogButtonBox,
 )
 from PyQt6.QtCore import (
     QSettings, pyqtSignal, Qt, QPoint, QRect, QSize, QByteArray, QUrl,
@@ -23,6 +24,7 @@ from . import utils
 from . import autostart
 from . import backup
 from . import xwm
+from . import links
 from .widgets import FloatingButton
 
 
@@ -120,21 +122,45 @@ _EDGES = {
 # NoteTextEdit — Shift+Enter list-break, Tab/Shift+Tab sublist nesting
 # ---------------------------------------------------------------------------
 class NoteTextEdit(QTextEdit):
+    linkRequested = pyqtSignal()     # Ctrl+K
+
+    # Set by StickyNote from the theme; dark themes need a light link colour.
+    link_color = links.LINK_COLOR_LIGHT
+
     def keyPressEvent(self, event):
         key = event.key()
         mods = event.modifiers()
         cursor = self.textCursor()
+        ctrl = Qt.KeyboardModifier.ControlModifier
+        shift = Qt.KeyboardModifier.ShiftModifier
+
+        if key == Qt.Key.Key_K and mods == ctrl:
+            self.linkRequested.emit()
+            return
 
         # Ctrl+Shift+V — paste as plain text, taking on the note's own
         # formatting instead of the source's fonts/colours/sizes.
-        if (key == Qt.Key.Key_V
-                and mods == (Qt.KeyboardModifier.ControlModifier
-                             | Qt.KeyboardModifier.ShiftModifier)):
+        if key == Qt.Key.Key_V and mods == (ctrl | shift):
             text = QApplication.clipboard().text()
             if text:
+                start = cursor.selectionStart()
+                self._leave_link_at_end()
                 self.insertPlainText(text)
+                links.autolink_range(self.document(), start,
+                                     self.textCursor().position(), self.link_color)
                 self.ensureCursorVisible()
             return
+
+        # A word just finished: turn it into a link if it's a URL/e-mail.
+        if (key in (Qt.Key.Key_Space, Qt.Key.Key_Return, Qt.Key.Key_Enter,
+                    Qt.Key.Key_Tab)
+                and not (mods & ctrl) and not cursor.hasSelection()):
+            links.autolink_before(cursor, self.link_color)
+
+        # Typing straight after a link must not extend it.
+        if (event.text() or key in (Qt.Key.Key_Return, Qt.Key.Key_Enter)) \
+                and not (mods & ctrl):
+            self._leave_link_at_end()
 
         # Tab / Shift+Tab — sublist nesting (only inside a list)
         if key in (Qt.Key.Key_Tab, Qt.Key.Key_Backtab) and cursor.currentList():
@@ -170,6 +196,39 @@ class NoteTextEdit(QTextEdit):
 
         super().keyPressEvent(event)
 
+    def _leave_link_at_end(self):
+        cursor = self.textCursor()
+        if cursor.hasSelection() or not cursor.charFormat().isAnchor():
+            return
+        r = links.link_range_at(self.document(), cursor.position())
+        if r is not None and r[1] == cursor.position():
+            self.setCurrentCharFormat(links.plain_format(cursor.charFormat()))
+
+    def insertFromMimeData(self, source):
+        cursor = self.textCursor()
+        text = source.text() if source.hasText() else ""
+        # Pasting a URL over selected words links the words instead of
+        # replacing them (the Notion/Slack behaviour).
+        if cursor.hasSelection() and links.looks_like_url(text):
+            links.apply_link(cursor, cursor.selectionStart(), cursor.selectionEnd(),
+                             links.normalize_href(text), self.link_color)
+            return
+        start = cursor.selectionStart()
+        self._leave_link_at_end()
+        super().insertFromMimeData(source)
+        links.autolink_range(self.document(), start,
+                             self.textCursor().position(), self.link_color)
+
+    def viewportEvent(self, event):
+        if event.type() == QEvent.Type.ToolTip:
+            href = self.anchorAt(event.pos())
+            if href:
+                QToolTip.showText(event.globalPos(), f"{href}\nCtrl+Click để mở", self)
+            else:
+                QToolTip.hideText()
+            return True
+        return super().viewportEvent(event)
+
     def _marker_block_at(self, pos):
         """Return the checklist block whose checkbox sits at viewport `pos`,
         or None. Single source of truth for the hit area, shared by the click
@@ -191,7 +250,15 @@ class NoteTextEdit(QTextEdit):
         return None
 
     def mousePressEvent(self, event):
-        """Tick/untick a checklist item by clicking its checkbox."""
+        """Tick/untick a checklist item by clicking its checkbox; Ctrl+click
+        opens a link (a plain click just places the cursor, for editing)."""
+        if (event.button() == Qt.MouseButton.LeftButton
+                and event.modifiers() & Qt.KeyboardModifier.ControlModifier):
+            href = self.anchorAt(event.pos())
+            if href:
+                QDesktopServices.openUrl(QUrl(href))
+                event.accept()
+                return
         if event.button() == Qt.MouseButton.LeftButton:
             block = self._marker_block_at(event.pos())
             if block is not None:
@@ -217,6 +284,13 @@ class NoteTextEdit(QTextEdit):
         """
         super().mouseMoveEvent(event)
         pos = event.pos()
+        if self.anchorAt(pos):
+            self.viewport().setCursor(
+                Qt.CursorShape.PointingHandCursor
+                if event.modifiers() & Qt.KeyboardModifier.ControlModifier
+                else Qt.CursorShape.IBeamCursor
+            )
+            return
         if _is_checklist_block(self.cursorForPosition(pos).block()):
             self.viewport().setCursor(
                 Qt.CursorShape.PointingHandCursor
@@ -944,6 +1018,7 @@ class FormatBar(QWidget):
     strikeClicked    = pyqtSignal()
     bulletClicked    = pyqtSignal()
     checklistClicked = pyqtSignal()
+    linkClicked      = pyqtSignal()
 
     # Defaults — buttons scale around these via apply_size()
     BTN_MIN, BTN_DEFAULT, BTN_MAX = 18, 22, 26
@@ -980,6 +1055,9 @@ class FormatBar(QWidget):
         self.checklist_btn = self._make_btn("", "checklistBtn",  "",                              "Checklist", "checklist",
                                             hint="click a box to tick it")
 
+        self.link_btn = self._make_btn("", "linkBtn", "", "Link", "link",
+                                       hint="Ctrl+click a link to open it")
+
         layout.addStretch()
         for btn in self._buttons():
             layout.addWidget(btn)
@@ -991,10 +1069,12 @@ class FormatBar(QWidget):
         self.strike_btn.clicked.connect(self.strikeClicked.emit)
         self.bullet_btn.clicked.connect(self.bulletClicked.emit)
         self.checklist_btn.clicked.connect(self.checklistClicked.emit)
+        self.link_btn.clicked.connect(self.linkClicked.emit)
 
     def _buttons(self):
         return (self.bold_btn, self.italic_btn, self.underline_btn,
-                self.strike_btn, self.bullet_btn, self.checklist_btn)
+                self.strike_btn, self.bullet_btn, self.checklist_btn,
+                self.link_btn)
 
     @staticmethod
     def _make_btn(label: str, name: str, extra_css: str, tooltip: str = "",
@@ -1056,6 +1136,8 @@ class FormatBar(QWidget):
         self.bullet_btn.setIconSize(QSize(icon_px, icon_px))
         self.checklist_btn.setIcon(utils.create_checklist_icon(btn_color, icon_px))
         self.checklist_btn.setIconSize(QSize(icon_px, icon_px))
+        self.link_btn.setIcon(utils.create_link_icon(btn_color, icon_px))
+        self.link_btn.setIconSize(QSize(icon_px, icon_px))
 
 
 # ---------------------------------------------------------------------------
@@ -1204,6 +1286,8 @@ class StickyNote(QWidget):
             else:
                 self.text_edit.setPlainText(content)
 
+        self._recolor_links()
+
         # Seed the title from body if still on the smart default — covers
         # both brand-new notes (empty body → DEFAULT_NOTE_TITLE) and legacy
         # notes loaded without a stored title (derive from existing body so
@@ -1315,6 +1399,8 @@ class StickyNote(QWidget):
         self.format_bar.strikeClicked.connect(self._toggle_strike)
         self.format_bar.bulletClicked.connect(self._toggle_bullet_list)
         self.format_bar.checklistClicked.connect(self._toggle_checklist)
+        self.format_bar.linkClicked.connect(self._edit_link)
+        self.text_edit.linkRequested.connect(self._edit_link)
         bg_layout.addWidget(self.format_bar)
 
         # Reflect cursor's current formatting in the toolbar's checked state.
@@ -1410,6 +1496,10 @@ class StickyNote(QWidget):
                 padding: 8px;
             }}
         """)
+        self.text_edit.link_color = (
+            links.LINK_COLOR_DARK if is_dark else links.LINK_COLOR_LIGHT
+        )
+        self._recolor_links()
         font = QFont()
         font.setFamilies(["Segoe UI", "Ubuntu", "Sans Serif"])
         font.setPointSize(config.FONT_SIZE)
@@ -1698,6 +1788,64 @@ class StickyNote(QWidget):
             self._set_markers(self.text_edit.textCursor(), _MARKER_UNCHECKED)
         self._refresh_format_bar()
 
+    # ------------------------------------------------------------------
+    # Links
+    # ------------------------------------------------------------------
+
+    def _recolor_links(self):
+        """Match link colour to the theme without counting as an edit."""
+        doc = self.text_edit.document()
+        blocked = doc.blockSignals(True)
+        try:
+            links.recolor_links(doc, self.text_edit.link_color)
+        finally:
+            doc.blockSignals(blocked)
+
+    def _edit_link(self):
+        """Ctrl+K / link button: add a link to the selection, or edit/remove
+        the link under the cursor."""
+        te = self.text_edit
+        doc = te.document()
+        cursor = te.textCursor()
+        existing = None
+        if not cursor.hasSelection():
+            existing = links.link_range_at(doc, cursor.position())
+        if existing:
+            start, end, href = existing
+        else:
+            start, end, href = cursor.selectionStart(), cursor.selectionEnd(), ""
+            clip = QApplication.clipboard().text().strip()
+            if links.looks_like_url(clip):
+                href = clip  # prefill: usually the link was just copied
+        sel = QTextCursor(doc)
+        sel.setPosition(start)
+        sel.setPosition(end, QTextCursor.MoveMode.KeepAnchor)
+        old_text = sel.selectedText()
+
+        dlg = LinkDialog(old_text, href, can_remove=bool(existing), parent=self)
+        result = dlg.exec()
+        if result == LinkDialog.REMOVE:
+            links.remove_link(doc, start, end)
+        elif result == QDialog.DialogCode.Accepted:
+            new_text, url = dlg.values()
+            if url:
+                href = links.normalize_href(url)
+                new_text = new_text or url
+                sel.beginEditBlock()
+                if new_text != old_text:
+                    base = links.plain_format(sel.charFormat())
+                    start = sel.selectionStart()
+                    sel.insertText(new_text, base)
+                    end = sel.position()
+                links.apply_link(sel, start, end, href, te.link_color)
+                sel.endEditBlock()
+                after = te.textCursor()
+                after.setPosition(end)
+                te.setTextCursor(after)
+        self.activateWindow()
+        te.setFocus()
+        self._refresh_format_bar()
+
     def _refresh_format_bar(self):
         """Sync FormatBar checked state with the cursor's current formatting."""
         fmt = self.text_edit.currentCharFormat()
@@ -1713,6 +1861,10 @@ class StickyNote(QWidget):
             cursor.currentList() is not None and not in_checklist
         )
         self.format_bar.checklist_btn.setChecked(in_checklist)
+        self.format_bar.link_btn.setChecked(
+            links.link_range_at(self.text_edit.document(), cursor.position())
+            is not None and fmt.isAnchor()
+        )
 
     def _refresh_title_display(self):
         """Push the current `_title` value to the title bar."""
@@ -1999,6 +2151,50 @@ class StickyNote(QWidget):
         if not self._is_being_deleted:
             self._save()
         super().closeEvent(event)
+
+
+# ---------------------------------------------------------------------------
+# LinkDialog — Ctrl+K: link text + address, with "remove link" when editing.
+# ---------------------------------------------------------------------------
+class LinkDialog(QDialog):
+    REMOVE = 2   # custom result code alongside Accepted (1) / Rejected (0)
+
+    def __init__(self, text: str, href: str, can_remove: bool, parent=None):
+        super().__init__(parent)
+        self.setWindowTitle("Sửa link" if can_remove else "Chèn link")
+        self.setModal(True)
+        self.setMinimumWidth(380)
+
+        layout = QVBoxLayout(self)
+        form = QFormLayout()
+        self.text_edit = QLineEdit(text)
+        self.text_edit.setPlaceholderText("(để trống: dùng địa chỉ)")
+        self.url_edit = QLineEdit(href)
+        self.url_edit.setPlaceholderText("https://…  ·  email  ·  ~/đường/dẫn/file")
+        form.addRow("Chữ hiển thị:", self.text_edit)
+        form.addRow("Địa chỉ:", self.url_edit)
+        layout.addLayout(form)
+
+        buttons = QDialogButtonBox(
+            QDialogButtonBox.StandardButton.Ok
+            | QDialogButtonBox.StandardButton.Cancel
+        )
+        buttons.button(QDialogButtonBox.StandardButton.Ok).setText("Lưu")
+        buttons.button(QDialogButtonBox.StandardButton.Cancel).setText("Huỷ")
+        if can_remove:
+            remove = buttons.addButton("Gỡ link",
+                                       QDialogButtonBox.ButtonRole.DestructiveRole)
+            remove.clicked.connect(lambda: self.done(self.REMOVE))
+        buttons.accepted.connect(self.accept)
+        buttons.rejected.connect(self.reject)
+        layout.addWidget(buttons)
+
+        # Focus whichever field still needs filling in.
+        (self.text_edit if href and not text else self.url_edit).setFocus()
+        self.url_edit.selectAll()
+
+    def values(self):
+        return self.text_edit.text().strip(), self.url_edit.text().strip()
 
 
 # ---------------------------------------------------------------------------

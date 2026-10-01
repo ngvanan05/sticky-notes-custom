@@ -87,6 +87,7 @@ SHORTCUTS = {
     "strike":    "Ctrl+Shift+S",
     "bullet":    "Ctrl+Shift+L",
     "checklist": "Ctrl+Shift+K",
+    "link":      "Ctrl+K",
 }
 
 # Reference table rendered by ShortcutsDialog: [(section, [(keys, what)])].
@@ -106,6 +107,8 @@ SHORTCUT_REFERENCE = [
     ]),
     ("Formatting", [
         ("Ctrl+Shift+V",         "Paste as plain text"),
+        (SHORTCUTS["link"],      "Insert or edit a link"),
+        ("Ctrl+Click a link",    "Open the link"),
         (SHORTCUTS["bold"],      "Bold"),
         (SHORTCUTS["italic"],    "Italic"),
         (SHORTCUTS["underline"], "Underline"),
