@@ -55,7 +55,7 @@ class FloatingButton(QPushButton):
     # Square chip dimension for title-bar tone buttons. Smaller than the bar
     # height so the drop shadow has vertical room to render before being
     # clipped by the title-bar bounds.
-    TITLE_BAR_SIZE = 28
+    TITLE_BAR_SIZE = 22
 
     # Translucent-white "glass" tokens. The same alpha values are reused for
     # every light theme; charcoal flips to a low-alpha white-on-dark recipe.

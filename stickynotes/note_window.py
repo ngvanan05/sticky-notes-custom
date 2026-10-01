@@ -880,7 +880,7 @@ class TitleBar(QWidget):
         self.add_btn = FloatingButton(
             "+",
             tone=FloatingButton.Tone.TITLE_BAR,
-            font_css="font-size: 16pt;",
+            font_css="font-size: 13pt;",
             tooltip="New note",
         )
         self.add_btn.clicked.connect(self.newNoteRequested.emit)
@@ -895,7 +895,7 @@ class TitleBar(QWidget):
         self.hide_btn = FloatingButton(
             "–",
             tone=FloatingButton.Tone.TITLE_BAR,
-            font_css="font-size: 14pt;",
+            font_css="font-size: 11pt;",
             tooltip=f"Ẩn note ({config.SHORTCUTS['hide_note']})",
         )
         self.hide_btn.clicked.connect(self.hideRequested.emit)
@@ -928,7 +928,7 @@ class TitleBar(QWidget):
         self.opts_btn = FloatingButton(
             "•••",
             tone=FloatingButton.Tone.TITLE_BAR,
-            font_css="font-size: 10pt;",
+            font_css="font-size: 8pt;",
             tooltip="Options",
         )
         self.opts_btn.clicked.connect(self.optionsRequested.emit)
@@ -945,7 +945,7 @@ class TitleBar(QWidget):
 
     def _refresh_pin_icon(self, *_args):
         """Repaint the thumbtack for the current checked state and theme colour."""
-        icon_px = max(14, int(FloatingButton.TITLE_BAR_SIZE * 0.66))
+        icon_px = max(12, int(FloatingButton.TITLE_BAR_SIZE * 0.66))
         self.pin_btn.setIcon(utils.create_pin_icon(
             self._btn_color, icon_px, filled=self.pin_btn.isChecked()
         ))

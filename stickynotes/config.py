@@ -13,7 +13,7 @@ THEMES = {
     "charcoal": {"bg": "#4A4A4A", "title": "#333333", "text": "#f0f0f0"},
 }
 DEFAULT_THEME = "yellow"
-TITLE_BAR_HEIGHT = 38           # taller bar gives the floating chip buttons room to cast a shadow
+TITLE_BAR_HEIGHT = 28           # slim bar: pinned notes take less of the screen
 SHADOW_GUTTER = 12          # transparent margin for the drop shadow
 RESIZE_ZONE = 16            # >= SHADOW_GUTTER so resize grip reaches the visible note edge
 MIN_NOTE_WIDTH = 160
@@ -48,7 +48,7 @@ CORNER_RADIUS_PX = 8         # rounded-corner radius used by the note body, titl
 #   BODY_EXPANDED — roomy soft shadow for the full note window
 #   BODY_COLLAPSED — tighter denser shadow so the floating-pill feel survives without the body's silhouette
 #   PANEL — softer mid-range shadow for the options popup
-SHADOW_BUTTON_CHIP    = (6,  2, 90)
+SHADOW_BUTTON_CHIP    = (4,  1, 90)
 SHADOW_BODY_EXPANDED  = (24, 5, 130)
 SHADOW_BODY_COLLAPSED = (14, 4, 175)
 SHADOW_PANEL          = (16, 4, 80)
